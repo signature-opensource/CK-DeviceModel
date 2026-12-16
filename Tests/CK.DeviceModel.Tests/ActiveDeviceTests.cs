@@ -17,13 +17,14 @@ public class ActiveDeviceTests
 {
     class EventCollector
     {
-        public readonly List<object> Events = new List<object>();
+        // The events are raised by the device's loops: read them through Snapshot().
+        readonly List<object> Events = new List<object>();
 
         public EventCollector( IActiveDevice device, bool useAllEvent )
         {
             if( useAllEvent )
             {
-                device.AllEvent.Sync += ( m, e ) => Events.Add( e );
+                device.AllEvent.Sync += ( m, e ) => LockedAdd( e );
             }
             else
             {
@@ -48,13 +49,51 @@ public class ActiveDeviceTests
         }
 
         /// <summary>
+        /// Gets a copy of the events collected so far.
+        /// </summary>
+        public List<object> Snapshot()
+        {
+            lock( Events )
+            {
+                return new List<object>( Events );
+            }
+        }
+
+        /// <summary>
         /// Replaces "SimpleScale" by "Scale" strings make <see cref="SimpleScaleEvent"/> look like <see cref="ScaleEvent"/>.
         /// </summary>
         /// <returns></returns>
         public IEnumerable<string> GetScaleEvents()
         {
-            return Events.Select( e => e.ToString()!.Replace( "SimpleScale", "Scale" ) );
+            return Snapshot().Select( e => e.ToString()!.Replace( "SimpleScale", "Scale" ) );
         }
+
+        /// <summary>
+        /// Same as <see cref="GetScaleEvents"/> with consecutive measures merged into one: how many measures a running
+        /// device raises depends on its timer, that a busy machine delays.
+        /// </summary>
+        public IEnumerable<string> GetScaleEventsWithMergedMeasures()
+        {
+            string? previous = null;
+            foreach( var e in GetScaleEvents() )
+            {
+                if( e != previous || e != "Measure!" ) yield return e;
+                previous = e;
+            }
+        }
+
+        /// <summary>
+        /// Waits until the events collected so far satisfy a condition (the test's CancelAfter bounds the wait).
+        /// </summary>
+        public async Task WaitForAsync( Func<List<object>, bool> condition, CancellationToken cancellation )
+        {
+            while( !condition( Snapshot() ) )
+            {
+                await Task.Delay( 10, cancellation );
+            }
+        }
+
+        public static bool IsReset( object e ) => e is ScaleResetEvent or SimpleScaleResetEvent;
 
     }
 
@@ -88,8 +127,8 @@ public class ActiveDeviceTests
         (await scale.StartAsync( TestHelper.Monitor )).ShouldBeTrue();
         scale.IsRunning.ShouldBeTrue();
 
-        // Let it run to have at least 2 measures.
-        await Task.Delay( 3 * config.PhysicalRate * config.MeasureStep, cancellation );
+        // Lets it run until it has at least 2 measures (a fixed delay is not enough on a busy machine).
+        await events.WaitForAsync( e => e.OfType<ICommonScaleMeasureEvent>().Count() >= 2, cancellation );
 
         if( mode == "StoppedReset" )
         {
@@ -104,13 +143,13 @@ public class ActiveDeviceTests
 
         if( mode == "StoppedReset" )
         {
-            // Let the the time to the event to be raised before restarting.
-            await Task.Delay( 50, cancellation );
+            // Waits for the reset event before restarting.
+            await events.WaitForAsync( e => e.Any( EventCollector.IsReset ), cancellation );
             (await scale.StartAsync( TestHelper.Monitor )).ShouldBeTrue();
         }
 
-        // Let it run to have at least one measure.
-        await Task.Delay( 2 * config.PhysicalRate * config.MeasureStep, cancellation );
+        // Lets it run until it has a measure after the reset.
+        await events.WaitForAsync( e => e.SkipWhile( x => !EventCollector.IsReset( x ) ).OfType<ICommonScaleMeasureEvent>().Any(), cancellation );
 
         // Stops it.
         (await scale.StopAsync( TestHelper.Monitor )).ShouldBeTrue();
@@ -118,9 +157,8 @@ public class ActiveDeviceTests
 
         if( mode == "StoppedReset" )
         {
-            events.GetScaleEvents()
+            events.GetScaleEventsWithMergedMeasures()
                          .ShouldBe( [ "Device 'ScaleHost/M' status changed: Running (StartCall).",
-                                      "Measure!",
                                       "Measure!",
                                       "Device 'ScaleHost/M' status changed: Stopped (StoppedCall).",
                                       "Reset",
@@ -130,18 +168,22 @@ public class ActiveDeviceTests
         }
         else
         {
-            events.GetScaleEvents()
+            events.GetScaleEventsWithMergedMeasures()
                          .ShouldBe( new[] { "Device 'ScaleHost/M' status changed: Running (StartCall).",
-                                                           "Measure!",
                                                            "Measure!",
                                                            "Reset",
                                                            "Measure!",
                                                            "Device 'ScaleHost/M' status changed: Stopped (StoppedCall)." } );
         }
 
-        var measures = events.Events.OfType<ICommonScaleMeasureEvent>().Select( e => e.Measure ).ToArray();
-        measures[1].ShouldBeGreaterThan( measures[0] );
-        measures[1].ShouldBeGreaterThan( measures[2] );
+        // The measures grow until the reset (the sum accumulates), the first one after the reset is smaller.
+        var all = events.Snapshot();
+        int reset = all.FindIndex( EventCollector.IsReset );
+        var before = all.Take( reset ).OfType<ICommonScaleMeasureEvent>().Select( e => e.Measure ).ToArray();
+        var after = all.Skip( reset ).OfType<ICommonScaleMeasureEvent>().Select( e => e.Measure ).ToArray();
+        before.Length.ShouldBeGreaterThanOrEqualTo( 2 );
+        before[^1].ShouldBeGreaterThan( before[0] );
+        after[0].ShouldBeLessThan( before[^1] );
 
         await host.ClearAsync( TestHelper.Monitor, waitForDeviceDestroyed: true );
     }
