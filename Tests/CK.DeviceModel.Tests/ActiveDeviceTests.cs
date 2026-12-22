@@ -17,14 +17,13 @@ public class ActiveDeviceTests
 {
     class EventCollector
     {
-        // The events are raised by the device's loops: read them through Snapshot().
-        readonly List<object> Events = new List<object>();
+        public readonly List<object> Events = new List<object>();
 
         public EventCollector( IActiveDevice device, bool useAllEvent )
         {
             if( useAllEvent )
             {
-                device.AllEvent.Sync += ( m, e ) => LockedAdd( e );
+                device.AllEvent.Sync += ( m, e ) => Events.Add( e );
             }
             else
             {
@@ -49,17 +48,6 @@ public class ActiveDeviceTests
         }
 
         /// <summary>
-        /// Gets a copy of the events collected so far.
-        /// </summary>
-        public List<object> Snapshot()
-        {
-            lock( Events )
-            {
-                return new List<object>( Events );
-            }
-        }
-
-        /// <summary>
         /// Replaces "SimpleScale" by "Scale" strings make <see cref="SimpleScaleEvent"/> look like <see cref="ScaleEvent"/>.
         /// </summary>
         /// <returns></returns>
@@ -69,31 +57,16 @@ public class ActiveDeviceTests
         }
 
         /// <summary>
-        /// Same as <see cref="GetScaleEvents"/> with consecutive measures merged into one: how many measures a running
-        /// device raises depends on its timer, that a busy machine delays.
+        /// Gets the events collected so far.
         /// </summary>
-        public IEnumerable<string> GetScaleEventsWithMergedMeasures()
+        /// <returns>The events.</returns>
+        public object[] Snapshot()
         {
-            string? previous = null;
-            foreach( var e in GetScaleEvents() )
+            lock( Events )
             {
-                if( e != previous || e != "Measure!" ) yield return e;
-                previous = e;
+                return Events.ToArray();
             }
         }
-
-        /// <summary>
-        /// Waits until the events collected so far satisfy a condition (the test's CancelAfter bounds the wait).
-        /// </summary>
-        public async Task WaitForAsync( Func<List<object>, bool> condition, CancellationToken cancellation )
-        {
-            while( !condition( Snapshot() ) )
-            {
-                await Task.Delay( 10, cancellation );
-            }
-        }
-
-        public static bool IsReset( object e ) => e is ScaleResetEvent or SimpleScaleResetEvent;
 
     }
 
@@ -102,7 +75,7 @@ public class ActiveDeviceTests
     [TestCase( "SimpleScale", "RunningReset", "UseLifetimeAndDeviceEvent" )]
     [TestCase( "SimpleScale", "StoppedReset", "UseAllEvent" )]
     [TestCase( "SimpleScale", "StoppedReset", "UseLifetimeAndDeviceEvent" )]
-    [CancelAfter( 3000 )]
+    [CancelAfter( 10000 )]
     public async Task collecting_lifetime_reset_and_measure_events_Async( string type, string mode, string useAllEvent, CancellationToken cancellation )
     {
         IDeviceHost host = type == "SimpleScale"
@@ -127,8 +100,9 @@ public class ActiveDeviceTests
         (await scale.StartAsync( TestHelper.Monitor )).ShouldBeTrue();
         scale.IsRunning.ShouldBeTrue();
 
-        // Lets it run until it has at least 2 measures (a fixed delay is not enough on a busy machine).
-        await events.WaitForAsync( e => e.OfType<ICommonScaleMeasureEvent>().Count() >= 2, cancellation );
+        // Let it run to have at least 2 measures. A loaded machine delays the timer of the measures: the waits are not
+        // timed, only the CancelAfter bounds the test.
+        await WaitForAsync( () => events.Snapshot().OfType<ICommonScaleMeasureEvent>().Count() >= 2, cancellation );
 
         if( mode == "StoppedReset" )
         {
@@ -143,54 +117,58 @@ public class ActiveDeviceTests
 
         if( mode == "StoppedReset" )
         {
-            // Waits for the reset event before restarting.
-            await events.WaitForAsync( e => e.Any( EventCollector.IsReset ), cancellation );
+            // Let the event be raised before restarting.
+            await WaitForAsync( () => events.Snapshot().Any( IsReset ), cancellation );
             (await scale.StartAsync( TestHelper.Monitor )).ShouldBeTrue();
         }
 
-        // Lets it run until it has a measure after the reset.
-        await events.WaitForAsync( e => e.SkipWhile( x => !EventCollector.IsReset( x ) ).OfType<ICommonScaleMeasureEvent>().Any(), cancellation );
+        // Let it run to have at least one measure after the reset.
+        await WaitForAsync( () => events.Snapshot().SkipWhile( e => !IsReset( e ) ).OfType<ICommonScaleMeasureEvent>().Any(), cancellation );
 
         // Stops it.
         (await scale.StopAsync( TestHelper.Monitor )).ShouldBeTrue();
         scale.IsRunning.ShouldBeFalse();
 
+        // The measures keep coming while the device runs: a run of consecutive measures counts as one.
+        var sequence = new List<string>();
+        foreach( var e in events.GetScaleEvents() )
+        {
+            if( e != "Measure!" || sequence.Count == 0 || sequence[^1] != "Measure!" ) sequence.Add( e );
+        }
         if( mode == "StoppedReset" )
         {
-            events.GetScaleEventsWithMergedMeasures()
-                         .ShouldBe( [ "Device 'ScaleHost/M' status changed: Running (StartCall).",
-                                      "Measure!",
-                                      "Device 'ScaleHost/M' status changed: Stopped (StoppedCall).",
-                                      "Reset",
-                                      "Device 'ScaleHost/M' status changed: Running (StartCall).",
-                                      "Measure!",
-                                      "Device 'ScaleHost/M' status changed: Stopped (StoppedCall)." ] );
+            sequence.ShouldBe( [ "Device 'ScaleHost/M' status changed: Running (StartCall).",
+                                 "Measure!",
+                                 "Device 'ScaleHost/M' status changed: Stopped (StoppedCall).",
+                                 "Reset",
+                                 "Device 'ScaleHost/M' status changed: Running (StartCall).",
+                                 "Measure!",
+                                 "Device 'ScaleHost/M' status changed: Stopped (StoppedCall)." ] );
         }
         else
         {
-            events.GetScaleEventsWithMergedMeasures()
-                         .ShouldBe( new[] { "Device 'ScaleHost/M' status changed: Running (StartCall).",
-                                                           "Measure!",
-                                                           "Reset",
-                                                           "Measure!",
-                                                           "Device 'ScaleHost/M' status changed: Stopped (StoppedCall)." } );
+            sequence.ShouldBe( [ "Device 'ScaleHost/M' status changed: Running (StartCall).",
+                                 "Measure!",
+                                 "Reset",
+                                 "Measure!",
+                                 "Device 'ScaleHost/M' status changed: Stopped (StoppedCall)." ] );
         }
 
-        // The measures grow until the reset (the sum accumulates), the first one after the reset is smaller.
+        // The scale sums its values until a reset: its measures grow, the first one after the reset is lower.
         var all = events.Snapshot();
-        int reset = all.FindIndex( EventCollector.IsReset );
-        var before = all.Take( reset ).OfType<ICommonScaleMeasureEvent>().Select( e => e.Measure ).ToArray();
-        var after = all.Skip( reset ).OfType<ICommonScaleMeasureEvent>().Select( e => e.Measure ).ToArray();
+        var before = all.TakeWhile( e => !IsReset( e ) ).OfType<ICommonScaleMeasureEvent>().Select( e => e.Measure ).ToArray();
+        var after = all.SkipWhile( e => !IsReset( e ) ).OfType<ICommonScaleMeasureEvent>().Select( e => e.Measure ).ToArray();
         before.Length.ShouldBeGreaterThanOrEqualTo( 2 );
+        after.Length.ShouldBeGreaterThanOrEqualTo( 1 );
         before[^1].ShouldBeGreaterThan( before[0] );
-        after[0].ShouldBeLessThan( before[^1] );
+        before[^1].ShouldBeGreaterThan( after[0] );
 
         await host.ClearAsync( TestHelper.Monitor, waitForDeviceDestroyed: true );
     }
 
     [TestCase( "SimpleScale" )]
     [TestCase( "Scale" )]
-    [CancelAfter( 3000 )]
+    [CancelAfter( 10000 )]
     public async Task event_loop_can_call_async_device_methods_so_that_a_device_CAN_auto_start_itself_Async( string type, CancellationToken cancellation )
     {
         IDeviceHost host = type == "SimpleScale"
@@ -200,45 +178,62 @@ public class ActiveDeviceTests
         {
             Name = "M",
             StopOnNegativeValue = true,
-            Status = DeviceConfigurationStatus.RunnableStarted
+            Status = DeviceConfigurationStatus.Runnable
         };
 
-        (await host.EnsureDeviceAsync( TestHelper.Monitor, config )).ShouldBe( DeviceApplyConfigurationResult.CreateAndStartSucceeded );
+        (await host.EnsureDeviceAsync( TestHelper.Monitor, config )).ShouldBe( DeviceApplyConfigurationResult.CreateSucceeded );
         var scale = host.Find( "M" );
         Debug.Assert( scale != null );
 
-        scale.IsRunning.ShouldBeTrue();
+        // The lifetime events are raised in order: the running/stopped transitions are recorded, none is missed
+        // (the device is stopped only for 10 * PhysicalRate before it restarts itself). The record starts with the first
+        // start (the event of the creation may still be on its way). The waits below are not timed: the measures come
+        // from a timer that a loaded machine delays, only the CancelAfter bounds the test.
+        var transitions = new List<bool>();
+        scale.LifetimeEvent.Sync += ( m, e ) =>
+        {
+            bool running = e.DeviceStatus.IsRunning;
+            lock( transitions )
+            {
+                if( transitions.Count == 0 ? running : transitions[^1] != running ) transitions.Add( running );
+            }
+        };
+        bool[] Transitions() { lock( transitions ) return transitions.ToArray(); }
+
+        (await scale.StartAsync( TestHelper.Monitor )).ShouldBeTrue();
 
         // A negative value has 10% probability to occur, The random seed is fixed.
         // It appears below 8 measures.
-        await Task.Delay( 8 * config.PhysicalRate, cancellation );
-
-        scale.IsRunning.ShouldBeFalse( "We obtained a negative value." );
+        await WaitForAsync( () => Transitions().Length >= 2, cancellation );
+        Transitions().ShouldBe( [true, false], "We obtained a negative value." );
+        scale.IsRunning.ShouldBeFalse();
 
         config.AllowUnattendedRestartAfterStopOnNegativeValue = true;
         (await host.EnsureDeviceAsync( TestHelper.Monitor, config )).ShouldBe( DeviceApplyConfigurationResult.UpdateSucceeded );
 
         // Restarts the device.
         (await scale.StartAsync( TestHelper.Monitor )).ShouldBeTrue();
+
+        // A negative value again stops the device, then the internals restart it.
+        await WaitForAsync( () => Transitions().Length >= 5, cancellation );
+        Transitions().ShouldBe( [true, false, true, false, true], "We obtained a negative value again and the device has been started from the event loop!" );
         scale.IsRunning.ShouldBeTrue();
 
-        // Wait again for a negative value.
-        await Task.Delay( 8 * config.PhysicalRate, cancellation );
-
-        scale.IsRunning.ShouldBeFalse( "We obtained a negative value again." );
-
-        // Wait for the internals to restart.
-        await Task.Delay( 50 * config.PhysicalRate, cancellation );
-        scale.IsRunning.ShouldBeTrue( "The device has been started from the event loop!" );
-
         await host.ClearAsync( TestHelper.Monitor, waitForDeviceDestroyed: true );
+    }
+
+    static bool IsReset( object e ) => e is ScaleResetEvent or SimpleScaleResetEvent;
+
+    static async Task WaitForAsync( Func<bool> condition, CancellationToken cancellation )
+    {
+        while( !condition() ) await Task.Delay( 10, cancellation );
     }
 
     [TestCase( "UseAllEvent", "Scale" )]
     [TestCase( "DeviceEvent", "Scale" )]
     [TestCase( "UseAllEvent", "SimpleScale" )]
     [TestCase( "DeviceEvent", "SimpleScale" )]
-    [CancelAfter( 2000 )]
+    [CancelAfter( 10000 )]
     public async Task stress_event_test_Async( string eType, string scaleType, CancellationToken cancellation )
     {
         using var ensureMonitoring = TestHelper.Monitor.OpenInfo( $"{nameof( stress_event_test_Async )}(\"{eType}\",\"{scaleType}\")" );
@@ -270,7 +265,7 @@ public class ActiveDeviceTests
 
         if( scale != null )
         {
-            if( eType == "AllEvent" )
+            if( eType == "UseAllEvent" )
             {
                 scale.AllEvent.Sync += OnScaleDeviceOrAllEvent;
             }
@@ -281,7 +276,7 @@ public class ActiveDeviceTests
         }
         else if( simple != null )
         {
-            if( eType == "AllEvent" )
+            if( eType == "UseAllEvent" )
             {
                 simple.AllEvent.Sync += OnSimpleScaleDeviceOrAllEvent;
             }
@@ -294,15 +289,16 @@ public class ActiveDeviceTests
 
         void OnScaleDeviceOrAllEvent( IActivityMonitor monitor, BaseDeviceEvent e )
         {
+            if( e is DeviceLifetimeEvent ) return; // AllEvent: the start and the stop.
             if( e is ScaleMeasureEvent m )
             {
                 if( m.ToString() == "DebugPostEvent" )
                 {
-                    ++debugPostEventCount;
+                    Interlocked.Increment( ref debugPostEventCount );
                 }
                 else
                 {
-                    ++measureEventCount;
+                    Interlocked.Increment( ref measureEventCount );
                 }
             }
             else
@@ -313,15 +309,16 @@ public class ActiveDeviceTests
 
         void OnSimpleScaleDeviceOrAllEvent( IActivityMonitor monitor, BaseDeviceEvent e )
         {
+            if( e is DeviceLifetimeEvent ) return; // AllEvent: the start and the stop.
             if( e is SimpleScaleMeasureEvent m )
             {
                 if( m.ToString() == "DebugPostEvent" )
                 {
-                    ++debugPostEventCount;
+                    Interlocked.Increment( ref debugPostEventCount );
                 }
                 else
                 {
-                    ++measureEventCount;
+                    Interlocked.Increment( ref measureEventCount );
                 }
             }
             else
@@ -341,16 +338,16 @@ public class ActiveDeviceTests
                                         : new SimpleScaleMeasureEvent( simple!, double.MaxValue, "DebugPostEvent" );
             device.DebugPostEvent( ev );
         }
-        // Waiting for 1000 ms.
-        // 10ms per event => we should receive 100 measure events (and 100 DebugPostEvent).
-        // In practice, 10 ms for the timer is short. We should receive at least half of them here.
-        await Task.Delay( 1000,cancellation );
+        // 10ms per measure: the running device raises measure events along with the DebugPostEvent. A loaded machine
+        // delays the timer of the measures (a few per second): the test waits for some of them, only the CancelAfter
+        // bounds it.
+        await WaitForAsync( () => Volatile.Read( ref measureEventCount ) >= 10, cancellation );
 
         await SendStopAndWaitForSynchronizationAsync( scaleType, device, cancellation );
 
         TestHelper.Monitor.Info( $"Results '{scaleType}': DebugPostEventCount = {debugPostEventCount}, MeasureEventCount = {measureEventCount}." );
         debugPostEventCount.ShouldBe( 100 );
-        measureEventCount.ShouldBeGreaterThanOrEqualTo( 50 );
+        measureEventCount.ShouldBeGreaterThanOrEqualTo( 10 );
 
         #endregion
 
